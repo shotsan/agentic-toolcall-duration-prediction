@@ -10,6 +10,10 @@ to seconds we apply ONE global scale constant k = median(duration)/median(score)
 Baseline = Continuum per-first-word mean (its shipped predictor).
 """
 from __future__ import annotations
+from pathlib import Path as _P
+ROOT = _P(__file__).resolve().parents[2]
+DATA = ROOT / "data"
+RESULTS = ROOT / "results"
 import json
 import numpy as np
 from scipy.stats import spearmanr
@@ -18,14 +22,14 @@ STATIC = ["bytecode_count", "weighted_bytecode", "complexity_bigO", "wcet_bound"
 
 
 def load_static():
-    rows = [json.loads(l) for l in open("apriori_scores.jsonl")]
+    rows = [json.loads(l) for l in open(str(DATA / "apriori_scores.jsonl"))]
     return rows
 
 
 def load_cachegrind():
     d = {}
     try:
-        for l in open("cachegrind_scores.jsonl"):
+        for l in open(str(DATA / "cachegrind_scores.jsonl")):
             r = json.loads(l)
             d[(r["instance_id"], r["step"])] = r
     except FileNotFoundError:

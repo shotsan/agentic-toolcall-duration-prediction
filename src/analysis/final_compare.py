@@ -7,27 +7,31 @@ wall-clock, on the FULL fixed dataset (499 instances).
 Drops timeout-clamped (>=119s) rows. One global scale per predictor (no ML).
 Metrics: Spearman rho (ranking), median APE, tail MAPE (slowest 20%).
 """
+from pathlib import Path as _P
+ROOT = _P(__file__).resolve().parents[2]
+DATA = ROOT / "data"
+RESULTS = ROOT / "results"
 import json, numpy as np
 from scipy.stats import spearmanr
 from collections import defaultdict
 
 # ground truth (drop timeouts)
 gt = {}
-for l in open("swe_verified_durations.jsonl"):
+for l in open(str(DATA / "swe_verified_durations.jsonl")):
     r = json.loads(l)
     if r["duration_s"] < 119.0:
         gt[(r["instance_id"], r["step"])] = r
 
 # cachegrind (env-matched)
 cg = {}
-for l in open("cachegrind_docker.jsonl"):
+for l in open(str(DATA / "cachegrind_docker.jsonl")):
     r = json.loads(l)
     if r.get("ok") and r.get("est_cycles"):
         cg[(r["instance_id"], r["step"])] = r
 
 # static scores
 st = {}
-for l in open("apriori_scores.jsonl"):
+for l in open(str(DATA / "apriori_scores.jsonl")):
     r = json.loads(l)
     st[(r["instance_id"], r["step"])] = r["scores"]
 

@@ -8,12 +8,16 @@ Strict python-code = the command is ONLY a python/pytest invocation (optionally
 with a heredoc), with NO leading shell utility and NO pipe/&&/; chaining to
 non-python work.
 """
+from pathlib import Path as _P
+ROOT = _P(__file__).resolve().parents[2]
+DATA = ROOT / "data"
+RESULTS = ROOT / "results"
 import json, re, numpy as np
 from scipy.stats import spearmanr
 import apriori_static as S
 
 gt = {}
-for l in open("swe_verified_durations.jsonl"):
+for l in open(str(DATA / "swe_verified_durations.jsonl")):
     r = json.loads(l)
     if r["duration_s"] < 119.0:
         gt[(r["instance_id"], r["step"])] = r

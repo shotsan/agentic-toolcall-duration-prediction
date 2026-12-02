@@ -7,19 +7,23 @@ No error metric. Just the three numbers side by side.
               shipped predictor (running average per first word)
 - OURS      = cachegrind cycles / real P-core frequency (5.1 GHz)
 """
+from pathlib import Path as _P
+ROOT = _P(__file__).resolve().parents[2]
+DATA = ROOT / "data"
+RESULTS = ROOT / "results"
 import json, numpy as np
 from collections import defaultdict
 
 FREQ = 5.1e9  # measured P-core frequency
 
 gt = {}
-for l in open("swe_verified_durations.jsonl"):
+for l in open(str(DATA / "swe_verified_durations.jsonl")):
     r = json.loads(l)
     if r["duration_s"] < 119.0:
         gt[(r["instance_id"], r["step"])] = r
 
 cg = {}
-for l in open("cachegrind_docker.jsonl"):
+for l in open(str(DATA / "cachegrind_docker.jsonl")):
     r = json.loads(l)
     if r.get("ok") and r.get("est_cycles"):
         cg[(r["instance_id"], r["step"])] = r
@@ -58,7 +62,7 @@ for i in idx:
 
 # also dump the full table (all commands) to a CSV for inspection
 import csv
-with open("predictions_table.csv", "w", newline="") as f:
+with open(str(RESULTS / "predictions_table.csv"), "w", newline="") as f:
     wri = csv.writer(f)
     wri.writerow(["instance_id", "step", "actual_s", "continuum_s", "ours_s",
                   "first_word", "command"])

@@ -8,11 +8,15 @@ Saves:
   saved_code/<instance_id>/embedded.json-> [{step, command, embedded_code}]
 """
 from __future__ import annotations
+from pathlib import Path as _P
+ROOT = _P(__file__).resolve().parents[2]
+DATA = ROOT / "data"
+RESULTS = ROOT / "results"
 import json, os, re, subprocess, sys, time
 from collections import defaultdict
 from pathlib import Path
 
-SAVE = Path("saved_code")
+SAVE = Path(str(ROOT / "saved_code"))
 SAVE.mkdir(exist_ok=True)
 
 # ---- parse file paths and embedded code from a bash command -----------------
@@ -46,7 +50,7 @@ def docker_image(iid):
 
 def load_cmds():
     by = defaultdict(list)
-    for line in open("trajs_commands.jsonl"):
+    for line in open(str(DATA / "trajs_commands.jsonl")):
         r = json.loads(line)
         by[r["instance_id"]].append(r)
     return by

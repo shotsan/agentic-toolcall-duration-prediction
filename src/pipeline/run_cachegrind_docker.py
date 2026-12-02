@@ -16,6 +16,10 @@ Output: cachegrind_docker.jsonl
   {instance_id, step, command, duration_s, est_cycles, mispredicts, ok}
 """
 from __future__ import annotations
+from pathlib import Path as _P
+ROOT = _P(__file__).resolve().parents[2]
+DATA = ROOT / "data"
+RESULTS = ROOT / "results"
 import json, re, subprocess, sys
 from collections import defaultdict
 
@@ -38,14 +42,14 @@ def image(iid):
 
 def load_cmds():
     by = defaultdict(list)
-    for l in open("swe_verified_durations.jsonl"):
+    for l in open(str(DATA / "swe_verified_durations.jsonl")):
         r = json.loads(l)
         if r["duration_s"] < 119.0:
             by[r["instance_id"]].append(r)
     return by
 
 
-def done_instances(path="cachegrind_docker.jsonl"):
+def done_instances(path=str(DATA / "cachegrind_docker.jsonl")):
     s = set()
     try:
         for l in open(path):
@@ -146,7 +150,7 @@ def main():
     by = load_cmds()
     insts = list(by.keys())[start:start + count]
     done = done_instances()
-    out = open("cachegrind_docker.jsonl", "a")
+    out = open(str(DATA / "cachegrind_docker.jsonl"), "a")
     for i, iid in enumerate(insts):
         if iid in done:
             print(f"[{i+1}/{len(insts)}] {iid}: skip", file=sys.stderr)

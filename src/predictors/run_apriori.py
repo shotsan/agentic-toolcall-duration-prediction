@@ -13,11 +13,15 @@ Then compute, per predictor, Spearman rho vs duration (ranking), + calibrated
 median/tail APE with a single global scale constant (not learned per-command).
 """
 from __future__ import annotations
+from pathlib import Path as _P
+ROOT = _P(__file__).resolve().parents[2]
+DATA = ROOT / "data"
+RESULTS = ROOT / "results"
 import json, re, sys
 from pathlib import Path
 import apriori_static as S
 
-SAVE = Path("saved_code")
+SAVE = Path(str(ROOT / "saved_code"))
 HEREDOC_RE = re.compile(r"<<\s*'?(\w+)'?\n(.*?)\n\1", re.DOTALL)
 DASHC_RE = re.compile(r"""python3?\s+-c\s+(['"])(.*?)\1""", re.DOTALL)
 PATH_RE = re.compile(r"[\w./\-]+\.(?:py|pyx)")
@@ -65,8 +69,8 @@ def shell_cost(cmd, files):
 
 
 def main():
-    rows = [json.loads(l) for l in open("swe_verified_durations.jsonl")]
-    out = open("apriori_scores.jsonl", "w")
+    rows = [json.loads(l) for l in open(str(DATA / "swe_verified_durations.jsonl"))]
+    out = open(str(DATA / "apriori_scores.jsonl"), "w")
     n_done = 0
     for r in rows:
         iid = r["instance_id"]

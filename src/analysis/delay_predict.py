@@ -7,6 +7,10 @@ physical constants:
 Compare predicted seconds to measured wall-clock. Also Continuum's predictor
 (per-first-word mean seconds). Metric: median/mean APE on the predicted TIME.
 """
+from pathlib import Path as _P
+ROOT = _P(__file__).resolve().parents[2]
+DATA = ROOT / "data"
+RESULTS = ROOT / "results"
 import json, numpy as np
 from collections import defaultdict
 
@@ -14,13 +18,13 @@ CLOCK_HZ = 5.0e9
 STARTUP_FLOOR = 0.10
 
 gt = {}
-for l in open("swe_verified_durations.jsonl"):
+for l in open(str(DATA / "swe_verified_durations.jsonl")):
     r = json.loads(l)
     if r["duration_s"] < 119.0:
         gt[(r["instance_id"], r["step"])] = r
 
 cg = {}
-for l in open("cachegrind_docker.jsonl"):
+for l in open(str(DATA / "cachegrind_docker.jsonl")):
     r = json.loads(l)
     if r.get("ok") and r.get("est_cycles"):
         cg[(r["instance_id"], r["step"])] = r

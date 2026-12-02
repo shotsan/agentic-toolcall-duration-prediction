@@ -11,21 +11,25 @@ Show per command, no invented metrics, no fabricated floor:
   M6 wcet_bound          : raw score
 Methods 1,2,3,5,6 are COST COUNTS, not seconds. Shown in native units.
 """
+from pathlib import Path as _P
+ROOT = _P(__file__).resolve().parents[2]
+DATA = ROOT / "data"
+RESULTS = ROOT / "results"
 import json, numpy as np, csv
 from collections import defaultdict
 
 FREQ = 5.1e9
 
 gt = {}
-for l in open("swe_verified_durations.jsonl"):
+for l in open(str(DATA / "swe_verified_durations.jsonl")):
     r = json.loads(l)
     if r["duration_s"] < 119.0:
         gt[(r["instance_id"], r["step"])] = r
 st = {}
-for l in open("apriori_scores.jsonl"):
+for l in open(str(DATA / "apriori_scores.jsonl")):
     r = json.loads(l); st[(r["instance_id"], r["step"])] = r["scores"]
 cg = {}
-for l in open("cachegrind_docker.jsonl"):
+for l in open(str(DATA / "cachegrind_docker.jsonl")):
     r = json.loads(l)
     if r.get("ok"):
         cg[(r["instance_id"], r["step"])] = r
@@ -60,7 +64,7 @@ for i in idx:
           f"{f(s.get('wcet_bound')):>9}  {gt[k]['command'][:30]!r}")
 
 # full CSV
-with open("all_methods_table.csv", "w", newline="") as fh:
+with open(str(RESULTS / "all_methods_table.csv"), "w", newline="") as fh:
     w = csv.writer(fh)
     w.writerow(["instance_id","step","actual_s","continuum_s","m4_cachegrind_s",
                 "m1_bytecode","m2_weighted","m3_complexity","m5_branch_mispred",

@@ -11,10 +11,14 @@ Resumable. Only commands whose referenced files we actually saved are runnable
 faithfully; others are marked ok=False (skipped from the clean comparison).
 """
 from __future__ import annotations
+from pathlib import Path as _P
+ROOT = _P(__file__).resolve().parents[2]
+DATA = ROOT / "data"
+RESULTS = ROOT / "results"
 import json, os, re, subprocess, sys, tempfile, shutil
 from pathlib import Path
 
-SAVE = Path("saved_code")
+SAVE = Path(str(ROOT / "saved_code"))
 SUMMARY = {
     "Ir": re.compile(r"I\s+refs:\s+([\d,]+)"),
     "I1_miss": re.compile(r"I1\s+misses:\s+([\d,]+)"),
@@ -27,7 +31,7 @@ def num(m):
     return float(m.group(1).replace(",", "")) if m else 0.0
 
 
-def done_keys(path="cachegrind_full.jsonl"):
+def done_keys(path=str(DATA / "cachegrind_full.jsonl")):
     s = set()
     try:
         for l in open(path):
@@ -76,11 +80,11 @@ def run_full(command: str, files: dict, timeout=150):
 
 
 def main():
-    rows = [json.loads(l) for l in open("swe_verified_durations.jsonl")]
+    rows = [json.loads(l) for l in open(str(DATA / "swe_verified_durations.jsonl"))]
     # drop timeout-clamped ground truth
     rows = [r for r in rows if r["duration_s"] < 119.0]
     done = done_keys()
-    out = open("cachegrind_full.jsonl", "a")
+    out = open(str(DATA / "cachegrind_full.jsonl"), "a")
     n = ok = 0
     for r in rows:
         key = (r["instance_id"], r["step"])

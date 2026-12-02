@@ -1,0 +1,64 @@
+% ISPASS 2027 submission skeleton. 9 pages max (references excluded), IEEE conference style,
+% double-blind: no names, no identifying URLs. Tick "tool/benchmark" on the submission form.
+\documentclass[conference]{IEEEtran}
+\usepackage{booktabs,graphicx,amsmath,hyperref}
+
+\title{A-Priori Estimation of Agent Tool-Call Duration from Instruction-Level Work:\\
+Cachegrind, Branch-Misprediction and Static Predictors on SWE-bench Verified}
+\author{\IEEEauthorblockN{Anonymous Author(s)}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+% 150 words. Problem: LLM-serving schedulers pin KV cache across tool calls and need the call's duration
+% before it runs. Continuum keys on the first word of the bash command. We estimate duration from the
+% work in the command (six a-priori predictors, no training). We replay 6,425 GPT-5 mini-swe-agent
+% commands from 499 SWE-bench Verified instances in their Docker images. Report: what each predictor
+% gives, where first-word averaging and instruction-level estimates differ, and the open tool.
+\end{abstract}
+
+\section{Introduction}
+% Agentic serving; tool calls idle the GPU/KV cache; pin-or-evict decision needs duration d.
+% duration = work_amount x environment_rate. Work is a property of the command; rate of the machine.
+% Contributions: (1) six a-priori predictors; (2) per-command ground truth for 6,425 commands;
+% (3) side-by-side comparison with the first-word mean used by Continuum; (4) open-source tool.
+
+\section{Background and Related Work}
+% Continuum (2511.02230): per-first-word mean, 2 s pin threshold.
+% Ask the Tool, Don't Guess (2609.18849): live progress signals. Complementary information regime.
+% MORI, TokenCake, Adaptive KV Retention, CacheWise, PBKV, Characterizing Coding Agent Workloads.
+% Branch predictors (TAGE, perceptron), llvm-mca, cachegrind: cite as sources of work/cycle estimates.
+% Take text from README section 5 (already polite and factual).
+
+\section{Predictors}
+% M1 bytecode count; M2 weighted bytecode; M3 complexity/Big-O; M4 cachegrind cycles
+% (Ir + 100 LLmiss + 15 mispredict, divided by measured 5.1 GHz P-core clock); M5 branch mispredicts;
+% M6 WCET-style bound. Cold vs. warm view: subtract measured startup (CPython 80.7M instr, bash 1.24M).
+% Source: docs/APRIORI_PLAN.md.
+
+\section{Methodology}
+% Workload: 499 instances, 6,425 commands, s3://swe-bench-submissions/bash-only/20250807_mini-v1.7.0_gpt-5.
+% Replay in swebench/sweb.eval.x86_64.<id> images; wall-clock = ground truth; drop timeout-clamped (>=119 s).
+% Machine, frequency, valgrind flags (--trace-children=yes, per-PID outputs summed).
+% Duration distribution: p50 0.103 s, p90 0.324 s, p99 1.59 s; 81.7\% under 0.2 s.
+
+\section{Results}
+% Table: actual / Continuum / M4 for representative commands (from results/all_methods_table.csv).
+% Table: Spearman per predictor (cachegrind ~0.74, branch mispredicts ~0.74, Continuum ~0.65).
+% Warm-start table (results/warm_cold_table.csv). Show raw values; no derived error metric.
+
+\section{Discussion}
+% Where M4 over-predicts (pytest, pip install: instruction count under valgrind != native time).
+% Where first word hides work (ls -la && tree walk: 6.3 s actual, 0.126 s Continuum, 6.03 s M4).
+% Threats: single machine, one agent model, replay vs. live, simulated vs. native cycles.
+
+\section{Artifact}
+% State that the tool will be open-sourced on acceptance; list scripts and data layout.
+
+\section*{Acknowledgments}
+% REQUIRED by ISPASS policy: disclose substantial generative-AI use (code, text, data, figures, citations).
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+\end{document}

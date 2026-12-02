@@ -10,6 +10,10 @@ Output: swe_verified_durations.jsonl
   {instance_id, step, command, first_word, duration_s, returncode}
 """
 from __future__ import annotations
+from pathlib import Path as _P
+ROOT = _P(__file__).resolve().parents[2]
+DATA = ROOT / "data"
+RESULTS = ROOT / "results"
 import json
 import sys
 import time
@@ -24,7 +28,7 @@ def docker_image(iid: str) -> str:
     return f"swebench/sweb.eval.x86_64.{iid.replace('__','_1776_')}:latest".lower()
 
 
-def load_commands(path="trajs_commands.jsonl"):
+def load_commands(path=str(DATA / "trajs_commands.jsonl")):
     by_inst = defaultdict(list)
     for line in open(path):
         r = json.loads(line)
@@ -81,7 +85,7 @@ def measure_instance(iid: str, cmds: list[dict], out_fh):
     return n
 
 
-def already_done(path="swe_verified_durations.jsonl"):
+def already_done(path=str(DATA / "swe_verified_durations.jsonl")):
     done = set()
     try:
         for line in open(path):
@@ -98,7 +102,7 @@ def main():
     by_inst = load_commands()
     insts = list(by_inst.keys())[start:start + count]
     done = already_done()
-    out = open("swe_verified_durations.jsonl", "a")  # APPEND, resumable
+    out = open(str(DATA / "swe_verified_durations.jsonl"), "a")  # APPEND, resumable
     total = 0
     for i, iid in enumerate(insts):
         if iid in done:

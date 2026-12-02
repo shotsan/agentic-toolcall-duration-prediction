@@ -4,15 +4,19 @@ Expensive (valgrind per command) -> only for embedded/runs_file kinds, resumable
 Appends to cachegrind_scores.jsonl: {instance_id, step, est_cycles, mispredicts}
 """
 from __future__ import annotations
+from pathlib import Path as _P
+ROOT = _P(__file__).resolve().parents[2]
+DATA = ROOT / "data"
+RESULTS = ROOT / "results"
 import json, sys
 from pathlib import Path
 from run_apriori import classify, get_code
 from apriori_sim import run_cachegrind
 
-SAVE = Path("saved_code")
+SAVE = Path(str(ROOT / "saved_code"))
 
 
-def done_keys(path="cachegrind_scores.jsonl"):
+def done_keys(path=str(DATA / "cachegrind_scores.jsonl")):
     s = set()
     try:
         for l in open(path):
@@ -23,9 +27,9 @@ def done_keys(path="cachegrind_scores.jsonl"):
 
 
 def main():
-    rows = [json.loads(l) for l in open("swe_verified_durations.jsonl")]
+    rows = [json.loads(l) for l in open(str(DATA / "swe_verified_durations.jsonl"))]
     done = done_keys()
-    out = open("cachegrind_scores.jsonl", "a")
+    out = open(str(DATA / "cachegrind_scores.jsonl"), "a")
     n = 0
     for r in rows:
         if (r["instance_id"], r["step"]) in done:

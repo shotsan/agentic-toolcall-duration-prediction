@@ -7,6 +7,10 @@ This is the EXACT setup Continuum used: mini-SWE-agent on SWE-bench, GPT-5.
 Output: trajs_commands.jsonl  {instance_id, step, command, first_word}
 """
 from __future__ import annotations
+from pathlib import Path as _P
+ROOT = _P(__file__).resolve().parents[2]
+DATA = ROOT / "data"
+RESULTS = ROOT / "results"
 import json
 import re
 import subprocess
@@ -14,7 +18,7 @@ import sys
 from pathlib import Path
 
 S3 = "s3://swe-bench-submissions/bash-only/20250807_mini-v1.7.0_gpt-5/trajs"
-OUT_DIR = Path("gpt5_trajs")
+OUT_DIR = Path(str(ROOT / "gpt5_trajs"))
 BASH_RE = re.compile(r"```bash\s*\n(.*?)\n```", re.DOTALL)
 
 
@@ -57,7 +61,7 @@ def main():
     n = int(sys.argv[1]) if len(sys.argv) > 1 else 30
     ids = list_instances(limit=n)
     print(f"Found {len(ids)} instances (showing first {n})", file=sys.stderr)
-    out = open("trajs_commands.jsonl", "w")
+    out = open(str(DATA / "trajs_commands.jsonl"), "w")
     total = 0
     for iid in ids:
         f = fetch_traj(iid)

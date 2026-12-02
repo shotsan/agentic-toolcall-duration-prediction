@@ -4,6 +4,10 @@ and APPEND a timestamped checkpoint row to results_log.csv + results_log.md.
 Run this after each measurement batch to keep a documented history.
 """
 from __future__ import annotations
+from pathlib import Path as _P
+ROOT = _P(__file__).resolve().parents[2]
+DATA = ROOT / "data"
+RESULTS = ROOT / "results"
 import json, time, datetime, os
 import numpy as np
 from sklearn.ensemble import RandomForestRegressor
@@ -11,8 +15,8 @@ from sklearn.model_selection import GroupKFold
 from scipy.stats import spearmanr
 from predict_swe import load, ape, baseline_firstword_mean, ours
 
-CSV = "results_log.csv"
-MD = "results_log.md"
+CSV = str(RESULTS / "results_log.csv")
+MD = str(RESULTS / "results_log.md")
 
 
 def main():

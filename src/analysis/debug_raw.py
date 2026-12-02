@@ -1,10 +1,14 @@
+from pathlib import Path as _P
+ROOT = _P(__file__).resolve().parents[2]
+DATA = ROOT / "data"
+RESULTS = ROOT / "results"
 import json, numpy as np
 cg = {}
-for l in open('cachegrind_scores.jsonl'):
+for l in open(str(DATA / "cachegrind_scores.jsonl")):
     r = json.loads(l)
     if r.get('est_cycles') is not None:
         cg[(r['instance_id'], r['step'])] = r
-rows = [json.loads(l) for l in open('swe_verified_durations.jsonl')]
+rows = [json.loads(l) for l in open(str(DATA / "swe_verified_durations.jsonl"))]
 
 
 def is_py(c):

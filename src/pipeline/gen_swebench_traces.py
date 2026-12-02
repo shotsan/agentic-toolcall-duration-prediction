@@ -15,6 +15,10 @@ We use a local model because the MODEL only determines WHICH commands are
 generated; the DURATION of a given command is set by the command + environment.
 """
 from __future__ import annotations
+from pathlib import Path as _P
+ROOT = _P(__file__).resolve().parents[2]
+DATA = ROOT / "data"
+RESULTS = ROOT / "results"
 import json
 import os
 import time
@@ -23,7 +27,7 @@ import sys
 # isolate: run under mini-env which has minisweagent installed
 from minisweagent.environments.docker import DockerEnvironment
 
-TRACE_OUT = os.environ.get("TRACE_OUT", "swebench_calls.jsonl")
+TRACE_OUT = os.environ.get("TRACE_OUT", str(DATA / "swebench_calls.jsonl"))
 _fh = open(TRACE_OUT, "a")
 _INSTANCE = {"id": "unknown", "step": 0}
 

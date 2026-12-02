@@ -1,9 +1,13 @@
+from pathlib import Path as _P
+ROOT = _P(__file__).resolve().parents[2]
+DATA = ROOT / "data"
+RESULTS = ROOT / "results"
 import json, re
 from pathlib import Path
 BASH_RE = re.compile(r"```bash\s*\n(.*?)\n```", re.DOTALL)
-out = open("trajs_commands.jsonl", "w")
+out = open(str(DATA / "trajs_commands.jsonl"), "w")
 n_inst = n_cmd = 0
-for f in sorted(Path("gpt5_trajs_all").rglob("*.traj.json")):
+for f in sorted(Path(str(ROOT / "gpt5_trajs_all")).rglob("*.traj.json")):
     iid = f.stem.replace(".traj", "")
     try:
         d = json.loads(f.read_text())

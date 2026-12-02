@@ -14,6 +14,10 @@ WARM (startup removed):
 So warm shows the predicted/real time of just the COMMAND'S WORK, excluding the
 fixed interpreter/process boot that a warm worker would not repay.
 """
+from pathlib import Path as _P
+ROOT = _P(__file__).resolve().parents[2]
+DATA = ROOT / "data"
+RESULTS = ROOT / "results"
 import json, numpy as np, csv
 from collections import defaultdict
 
@@ -23,12 +27,12 @@ SH_START = 1.24e6              # shell command
 WALL_FLOOR = 0.09              # measured wall-clock startup floor (s)
 
 gt = {}
-for l in open("swe_verified_durations.jsonl"):
+for l in open(str(DATA / "swe_verified_durations.jsonl")):
     r = json.loads(l)
     if r["duration_s"] < 119.0:
         gt[(r["instance_id"], r["step"])] = r
 cg = {}
-for l in open("cachegrind_docker.jsonl"):
+for l in open(str(DATA / "cachegrind_docker.jsonl")):
     r = json.loads(l)
     if r.get("ok") and r.get("est_cycles"):
         cg[(r["instance_id"], r["step"])] = r
@@ -70,7 +74,7 @@ for i in idx:
     print(f"{a:9.3f} {aw:9.3f} | {cont(k):8.3f} | {m4c:9.3f} {m4w:9.3f}  "
           f"{gt[k]['command'][:28]!r}")
 
-with open("warm_cold_table.csv", "w", newline="") as fh:
+with open(str(RESULTS / "warm_cold_table.csv"), "w", newline="") as fh:
     w = csv.writer(fh)
     w.writerow(["instance_id","step","actual_cold_s","actual_warm_s",
                 "continuum_s","m4_cold_s","m4_warm_s","command"])

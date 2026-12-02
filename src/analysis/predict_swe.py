@@ -19,6 +19,10 @@ tasks -> generalization to unseen instances, not interpolation).
 Metrics: MAPE, median APE, tail MAPE (slow 20%), Spearman rho.
 """
 from __future__ import annotations
+from pathlib import Path as _P
+ROOT = _P(__file__).resolve().parents[2]
+DATA = ROOT / "data"
+RESULTS = ROOT / "results"
 import json
 import re
 import numpy as np
@@ -50,7 +54,7 @@ def feats(cmd: str) -> list[float]:
 def load():
     cmds, fw, X, y, groups = [], [], [], [], []
     fw_ids = {}
-    for line in open("swe_verified_durations.jsonl"):
+    for line in open(str(DATA / "swe_verified_durations.jsonl")):
         r = json.loads(line)
         if r.get("duration_s") is None:
             continue
