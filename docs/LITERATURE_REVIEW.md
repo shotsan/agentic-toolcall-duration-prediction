@@ -30,6 +30,26 @@ Eight sections follow. Section 9 states the gap and Section 10 maps each section
 
 **What the group says about duration.** Every system above either assumes a duration, uses a per-name average, measures idleness while it happens, or reads progress mid-call. None estimates duration from the work in the command before the call starts.
 
+## 2b. How prior systems estimate tool-call duration, and what they report
+
+Read from the full texts (Dec 12, 2026). The ordering of signals follows Liu et al. (Ask the Tool, Don't Guess, 2609.18849, Table 1).
+
+| Signal | Systems | How the duration is obtained | Reported result |
+|---|---|---|---|
+| Fixed timeout | Anthropic prompt-cache TTL (5 min / 1 h), CachedAttention, SGLang; Continuum public fork | A constant | Choi and Joshi (2608.30830) note that Continuum's public fork omits the paper's estimator and ships a 2 s pin TTL. |
+| Elapsed time | InferCept (2402.01869) | Offline profiling per augmentation type; for variable or unprofiled calls, T = now - call start | 93% of an oracle's performance on a mixed workload. |
+| Per-tool / per-API history | Continuum (2511.02230), LAMPS (Shahout et al., NeurIPS 2025, 2410.18248), TokenCake (EuroSys 2027, 2510.18586) | Empirical distribution or mean per tool (Continuum); per API type (LAMPS); exponentially weighted moving average, blended with a user-declared value (TokenCake) | Liu et al.: Continuum asks for about a hundred past calls per tool before trusting its distribution. |
+| Argument history | CacheWise (2606.16824) | Distribution of durations of calls with similar (tool_name, tool_args), clustered | Moving from a global mean through tool-name-only to 100 argument clusters lowers evictions and session completion time, up to 19%. |
+| Declared duration | TokenCake, Mooncake, TensorRT-LLM retention config, vLLM | Caller states it before the call | Fixed before the call; corrected only when it returns (Liu et al.). |
+| Engine observation, no per-call prediction | MORI (2606.00866), ThunderAgent (2602.13692), Observation-not-Prediction (2606.01839) | Program idleness, phase markers, occupancy | MORI: heavy-tailed calls are rarely pinned under Continuum's rule. ThunderAgent: unpredictable tools cause thrashing and stranded KV memory in Continuum through incorrect TTL estimates. |
+| Live progress | Ask the Tool, Don't Guess (2609.18849) | Progress the running tool reports | Median ETA deviation at 50% of a call about a fifth of duration vs a third for the best history predictor; at 90%, under 10% vs 80%. Pooled-environment history is an order of magnitude worse near the end than matching history. |
+
+**Characterization studies of durations**
+- TraceLab (Zhu et al., 2606.30560): Claude Code's Bash calls run from milliseconds to minutes with a median below one second. Calls under 1 s are 70% of calls and under 1% of tool time; calls over 1 min are 4.9% of calls and 92% of tool time. The study concludes tool type alone is insufficient and recommends using the semantics of the requested operation.
+- MORI's trace analysis of 11.4k TraceLab sessions and 391 AgentX sessions: a shell command may finish in hundreds of milliseconds, while a pytest may run for minutes.
+
+**Common thread.** Every pre-call estimator above reads the tool's name, its arguments as text, its history, a declared value, or the engine's state. None reads the work the command will do. That is the gap this paper addresses.
+
 ## 3. Predicting LLM request length for scheduling
 
 A parallel literature predicts the output length of a request so shortest-job-first can avoid head-of-line blocking.
