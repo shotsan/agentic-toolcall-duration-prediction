@@ -1,115 +1,124 @@
 \documentclass[conference,10pt]{IEEEtran}
-\usepackage{etoolbox}
-\usepackage{booktabs,graphicx,amsmath,xcolor}
+\usepackage{booktabs,graphicx,amsmath}
 \usepackage[hidelinks]{hyperref}
 \pagestyle{plain}
+\setlength{\textfloatsep}{6pt plus 2pt}
+\setlength{\abovecaptionskip}{2pt}
+\newcommand{\cmd}[1]{\texttt{#1}}
 
-\title{How Long Will This Tool Call Take?\\
-A-Priori Duration Estimates for Agent Tool Calls from Instruction-Level Work}
+\title{Beyond the First Word: Estimating Agent Tool-Call\\Duration from Instruction-Level Work}
 \author{\IEEEauthorblockN{Anonymous Author(s)}}
 
-\setlength{\textfloatsep}{6pt plus 2pt}\setlength{\abovecaptionskip}{2pt}
 \begin{document}
 \maketitle
 
 \begin{abstract}
-Coding agents alternate between LLM inference and tool calls, and each tool call leaves the agent's KV cache idle on the GPU. The serving system must decide, before the call starts, whether to keep that cache or evict it, and the right choice depends on how long the call will take. The duration is unknown in advance, spans milliseconds to minutes, and depends on what the command does and on the machine. Current systems estimate it from history keyed by a label: Continuum averages past durations that share the first word of the bash command, so a one-directory \texttt{ls} and a repository walk receive the same estimate. We estimate duration as \emph{work}$\times$\emph{machine rate} and measure the work before the call. We contribute six training-free predictors, wall-clock ground truth for 6,348 GPT-5 mini-swe-agent commands from 499 SWE-bench Verified instances replayed in their own Docker images, and an open pipeline. Cachegrind cycles divided by the measured 5.1\,GHz clock reach Spearman $\rho=0.744$ with measured duration, against $0.616$ for the first-word mean. On the 95 commands that take at least one second, the values are $0.697$ and $-0.251$.
+When a coding agent makes a tool call, the serving system must decide at once whether to keep the agent's KV cache in GPU memory, and the right decision depends on how long the call will run. Current schedulers estimate the duration from history keyed by a label: Continuum averages past durations of commands that share a first word, so \cmd{ls -la} and \cmd{ls -la} followed by a repository walk receive estimates of 0.14\,s and 0.13\,s, although they take 0.10\,s and 6.3\,s. We estimate duration from the work a command performs and evaluate six training-free work estimators on 6,348 commands that GPT-5 issued through mini-swe-agent on 499 SWE-bench Verified tasks, each replayed and timed in its task container. Cycle counts from Cachegrind, converted to seconds with the measured core clock, rank durations with Spearman $\rho=0.74$, against $0.62$ for the first-word mean. On the 95 commands that run for at least one second, Cachegrind time keeps $\rho=0.70$ while the first-word mean drops to $-0.25$. Of the 13 commands longer than Continuum's 2\,s pinning threshold, Cachegrind time places all 13 above it and the first-word mean places 3.
 \end{abstract}
 
-\section{Problem and Challenge}
-LLM serving engines such as vLLM~\cite{kwon2023vllm} free a finished request's KV blocks when other requests wait. For an agent, a request that ends in a tool call is not finished: the next turn reuses the whole prefix~\cite{zheng2024sglang}. Evicting it forces recomputation; keeping it holds memory that other requests could use. InferCept~\cite{abhyankar2024infercept} chooses between preserving, discarding and swapping per interception, and Continuum~\cite{li2025continuum} pins the cache with a time-to-live (TTL). Both need the call's duration $d$ before it runs.
+\section{Introduction}
+\textbf{Problem.} LLM agents interleave model inference with tool calls. During a tool call the agent's KV cache sits idle, and the next turn reuses all of it~\cite{zheng2024sglang}. Engines such as vLLM~\cite{kwon2023vllm} free it when other requests wait, and the agent recomputes its context when the call returns. Keeping it (\emph{pinning}) avoids recomputation but holds memory other requests could use. InferCept~\cite{abhyankar2024infercept} and Continuum~\cite{li2025continuum} make this choice per call, and both need the call's duration at the moment the call starts.
 
-Estimating $d$ is hard. (i) The range is wide: in our data the median is 0.103\,s and the longest completed call 6.65\,s, while 10 calls ran past the 119\,s timeout. (ii) The same command name does very different amounts of work: \texttt{ls -la} takes 0.1\,s, while \texttt{ls -la \&\& <tree walk>} takes 6.3\,s. (iii) $d$ mixes a property of the command (how much it computes) with a property of the machine (how fast it computes).
+\textbf{Why it is hard.} Durations span tens of milliseconds to minutes, and the command name says little about where a call falls: our 605 commands that begin with \cmd{ls} range from 0.09\,s to 6.7\,s. Duration also mixes two quantities: how much work the command does, and how fast the machine does it.
 
-\section{Prior Art}
-\textbf{History keyed by a label.} Continuum's released code parses the first word of the bash command and keeps a running mean of past durations for it; if the mean is at most 2\,s it pins the cache for a fixed 2\,s. TokenCake, MORI, CacheWise and PBKV~\cite{tokencake2025,mori2026,cachewise2026,pbkv2026} manage agent KV caches with declared estimates, observed idleness, name/argument clustering or workflow prediction. A workload study~\cite{codingagentchar2026} lists tool-latency prediction as an open opportunity.
+\textbf{Current approach.} Continuum keys each bash call by its first word and estimates the duration as the mean of past durations for that word; if the mean is at most 2\,s it pins the cache for 2\,s~\cite{li2025continuum}. This tracks short commands, whose duration is mostly start-up shared by every command with the same first word, but cannot separate calls that share a first word and differ in work (Table~\ref{tab:examples}).
 
-\textbf{Reading progress during the call.} Ask the Tool, Don't Guess~\cite{asktool2026} reads a running tool's progress. That signal exists only after the call starts; the pin decision is made at the start.
+\textbf{Our idea.} We model duration as $d = d_0 + W/f$: a measured start-up floor $d_0$, plus the command's work $W$ in cycles divided by the core clock $f$. $W$ belongs to the command; $f$ and $d_0$ belong to the machine and are measured, not fitted. We ask whether work orders tool-call durations better than label history.
 
-\textbf{Predicting time from code.} WCET analysis~\cite{wilhelm2008wcet} bounds execution time with a micro-architectural model; llvm-mca, Ithemal~\cite{mendis2019ithemal} and uiCA~\cite{abel2022uica} predict basic-block throughput; learned models regress runtime from program text~\cite{akhauri2025rlm}. These target single programs or loops, not shell pipelines running inside a repository with installed packages and an interpreter start-up cost.
-
-\section{Idea and Predictors}
-We write $d = W \times r$, where $W$ is the work in the command and $r$ the time per unit of work on the machine. $W$ is a property of the command and can be measured before the scheduling decision; $r$ is a property of the machine and is set from a physical constant, not fitted. No predictor uses training or labeled durations.
-
-\textbf{Static code metrics.} \textbf{M1} counts CPython bytecode instructions in the code the command runs (file size for shell readers); \textbf{M2} weights them by per-opcode cost class; \textbf{M3} is the loop-nesting complexity class~\cite{baik2024codecomplex}; \textbf{M6} is a WCET-style bound, worst-case loop iterations times body cost~\cite{wilhelm2008wcet}.
+\textbf{Contributions.}
 \begin{itemize}\setlength\itemsep{0pt}
-\item \textbf{M4 Cachegrind cycles}: the full command runs under Valgrind~\cite{nethercote2007valgrind} with \texttt{--trace-children=yes} inside the task's container; per-process outputs are summed. $\hat c = I_r + 100\,M_{LL} + 15\,M_{br}$; $\hat d = \hat c / 5.1$\,GHz, the measured P-core clock of the i7-13700F.
-\item \textbf{M5 branch mispredictions}: mispredict count from TAGE-SC-L~\cite{seznec2016tagescl} and perceptron~\cite{jimenez2001perceptron} simulators.
+\item A per-command ground-truth dataset: wall-clock durations of 6,348 GPT-5 mini-swe-agent commands from 499 SWE-bench Verified tasks, each replayed in the task's own container (\S\ref{sec:method}).
+\item Six training-free work estimators, from static bytecode counts to instruction-level Cachegrind cycles and simulated branch mispredictions (\S\ref{sec:estimators}).
+\item A comparison with the first-word mean: Cachegrind time ranks durations better ($\rho=0.74$ vs.\ $0.62$; $0.70$ vs.\ $-0.25$ above one second), flags all 13 commands longer than 2\,s against 3, and overestimates test runners and installs (\S\ref{sec:results}).
 \end{itemize}
-M4 is in seconds; the others are counts, so we compare them by rank.
 
-\section{Methodology}
-\textbf{Workload.} The public SWE-bench bash-only trajectories of GPT-5 with mini-swe-agent (20250807) on SWE-bench Verified~\cite{jimenez2024swebench}: 499 instances, 6,435 commands. This is the benchmark and agent Continuum evaluates on.
+\section{Related Work}
+\textbf{Agent KV-cache management.} InferCept~\cite{abhyankar2024infercept} chooses per interception between preserving, discarding, and swapping context; Continuum~\cite{li2025continuum} pins with a time-to-live. TokenCake, MORI, CacheWise, and PBKV~\cite{tokencake2025,mori2026,cachewise2026,pbkv2026} offload, tier, or evict caches from declared estimates, observed idleness, name and argument clustering, or predicted workflow steps, and a workload study names tool-latency prediction as an open opportunity~\cite{codingagentchar2026}. Our estimators supply the duration input these policies consume.
 
-\textbf{Ground truth.} Each command is replayed in its instance's \texttt{swebench/sweb.eval} Docker image and its wall-clock time recorded. We drop 10 timeout-clamped calls ($\geq$119\,s) and 77 calls without a Cachegrind result, leaving 6,348 commands with every estimate. All referenced files are saved from the image so the static predictors see the full code.
+\textbf{Reading progress during the call.} Ask the Tool, Don't Guess~\cite{asktool2026} reads a running tool's progress. That signal appears after the call starts; our estimate serves the decision at the start, and the two can be combined.
 
-\textbf{Baseline.} Continuum's first-word mean, computed leave-one-out over the other commands with the global mean as cold-start fallback.
+\textbf{Predicting execution time from code.} WCET analysis bounds execution time with a microarchitectural model~\cite{wilhelm2008wcet}. Basic-block models such as Ithemal~\cite{mendis2019ithemal} and uiCA~\cite{abel2022uica} predict throughput of short loops, and regression language models predict runtime from program text~\cite{akhauri2025rlm}. These target loops or single programs, not shell pipelines that start interpreters and run test suites.
 
-\section{Results}
-\textbf{Distribution.} Median 0.103\,s, p90 0.320\,s, p99 1.254\,s; 82.1\% finish within 0.2\,s. Top first words: \texttt{nl} (1,848), \texttt{grep} (1,130), \texttt{python} (973), \texttt{ls} (605).
+\section{Work Estimators}\label{sec:estimators}
+No estimator uses training or measured durations. \textbf{Bytecode count} counts CPython bytecode instructions in the command's code (file size for readers such as \cmd{nl}); \textbf{weighted bytecode} weights opcodes by cost class; \textbf{complexity class} is the loop-nesting class~\cite{baik2024codecomplex}; \textbf{WCET bound} multiplies worst-case loop iterations by body cost.
+\textbf{Cachegrind time} runs the command and its children under Cachegrind~\cite{nethercote2007valgrind} in the task container and combines instructions $I$, last-level misses $M_{LL}$, and branch mispredictions $M_{br}$ into $W = I + 100\,M_{LL} + 15\,M_{br}$ cycles; the estimate is $W/f$, with $f=5.1$\,GHz the measured P-core clock of our i7-13700F. \textbf{Mispredict count} is $M_{br}$ from TAGE-SC-L~\cite{seznec2016tagescl} and perceptron~\cite{jimenez2001perceptron} predictors. Only Cachegrind time is in seconds, so we compare all estimators by rank.
+
+Cachegrind time obtains $W$ by executing the command, so it measures how well work explains duration; it is not yet available before the call (\S\ref{sec:next}).
+
+\section{Methodology}\label{sec:method}
+\textbf{Workload.} We used the public GPT-5 mini-swe-agent trajectories on SWE-bench Verified~\cite{jimenez2024swebench} (bash-only leaderboard, 2025-08-07), the setting Continuum evaluates: 6,435 commands from 499 tasks.
+
+\textbf{Ground truth.} We replayed each command in its task's SWE-bench Docker image and recorded wall-clock duration. We excluded 10 commands that reached the 119\,s timeout and 77 without a Cachegrind result, leaving 6,348. Static estimators read the full referenced files, saved from the image.
+
+\textbf{Baseline.} For each command, the first-word mean is the average duration of all \emph{other} commands with the same first word, with the global mean for unseen words. This gives it more history than Continuum has at run time.
+
+\textbf{Metric.} A pinning policy must tell long calls from short ones, so we report Spearman rank correlation $\rho$ with measured duration, with the raw estimates. Adding $d_0$ leaves $\rho$ unchanged.
+
+\section{Results}\label{sec:results}
+\textbf{Most commands are short.} Median duration is 0.10\,s, p90 0.32\,s, and p99 1.3\,s; 82\% finish within 0.2\,s. The top first words are \cmd{nl} (1,848), \cmd{grep} (1,130), \cmd{python} (973), and \cmd{ls} (605).
 
 \begin{figure}[t]
-\centering\includegraphics[width=\columnwidth]{fig_scatter.pdf}\vspace{-2mm}
-\caption{Estimate vs.\ measured time, 6,348 commands (log scale). Dashed: equal.}
+\centering\includegraphics[width=\columnwidth]{fig_scatter.pdf}
+\caption{Estimates against duration, 6,348 commands. Above one second (red) the first-word mean stays flat while Cachegrind time rises with duration. Dashed: estimate equals duration.}
 \label{fig:scatter}
 \end{figure}
 
 \begin{table}[t]
 \centering\footnotesize
-\caption{Spearman rank correlation with measured duration.}
+\caption{Spearman rank correlation between each estimate and measured duration. Cachegrind time and mispredict count keep their ordering on long commands; the first-word mean reverses.}
 \label{tab:rho}
+\setlength\tabcolsep{3pt}
+\resizebox{\columnwidth}{!}{%
 \begin{tabular}{lrrr}
 \toprule
-Predictor & $n$ & all & $\geq$1\,s ($n$=95)\\
+Estimator & $n$ & All & $\geq$1\,s ($n$=95)\\
 \midrule
-Continuum first-word mean & 6,348 & 0.616 & $-0.251$\\
-M4 Cachegrind cycles/5.1\,GHz & 6,348 & \textbf{0.744} & \textbf{0.697}\\
-M5 branch mispredictions & 6,348 & 0.738 & 0.651\\
-M1 bytecode count & 5,368 & $-0.438$ & --\\
-M2 weighted bytecode & 5,368 & $-0.421$ & --\\
-M3 complexity & 5,369 & $-0.513$ & --\\
-M6 WCET-style bound & 5,369 & $-0.510$ & --\\
+First-word mean (Continuum) & 6,348 & 0.62 & $-0.25$\\
+Cachegrind time & 6,348 & \textbf{0.74} & \textbf{0.70}\\
+Mispredict count & 6,348 & 0.74 & 0.65\\
+Bytecode count / weighted & 5,368 & $-0.44$ / $-0.42$ & --\\
+Complexity class / WCET bound & 5,369 & $-0.51$ / $-0.51$ & --\\
 \bottomrule
-\end{tabular}
+\end{tabular}}
 \end{table}
 
 \begin{table}[t]
 \centering\footnotesize
-\caption{Measured and estimated seconds for the longest commands.}
-\label{tab:rows}
+\caption{Duration and estimates in seconds. The two \cmd{ls} commands receive nearly equal first-word estimates; Cachegrind time separates them. Test runners and installs are where Cachegrind time overestimates.}
+\label{tab:examples}
 \setlength\tabcolsep{3pt}
-\begin{tabular}{p{3.6cm}rrr}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lrrr}
 \toprule
-Command & Measured & Continuum & M4\\
+Command & Duration & First-word & Cachegrind\\
 \midrule
-\texttt{ls -la \&\& <tree walk>} & 6.65 & 0.13 & 6.05\\
-\texttt{ls -la \&\& <repo tree>} & 6.33 & 0.13 & 6.03\\
-\texttt{pytest -q -x} & 5.19 & 9.16 & 262.55\\
-\texttt{python <<PY ... || pip install} & 3.02 & 0.41 & 5.42\\
-\texttt{pip install -U pip setuptools} & 2.67 & 0.41 & 11.55\\
-\texttt{python <<PY (sklearn KMeans)} & 2.04 & 0.41 & 6.64\\
+\cmd{ls -la} (median of 449) & 0.10 & 0.14 & 0.0003\\
+\cmd{ls -la \&\& <repo tree walk>} & 6.3 & 0.13 & 6.0\\
+\cmd{python <<PY} (sklearn KMeans) & 2.0 & 0.41 & 6.6\\
+\cmd{pip install -U pip setuptools} & 2.7 & 0.41 & 12\\
+\cmd{pytest -q -x} & 5.2 & 9.2 & 260\\
 \bottomrule
-\end{tabular}
+\end{tabular}}
 \end{table}
 
-\textbf{Short commands.} Under 1\,s, medians are 0.103\,s measured, 0.117\,s first-word and 0.0015\,s M4. Process and interpreter start-up dominate; the first-word mean absorbs it and M4's count of the command's own work does not. The artifact includes a warm-start view that subtracts measured start-up (80.7M instructions for \texttt{python3 -c pass}, 0.09\,s floor).
+\textbf{Short commands are start-up.} Below one second the median duration is 0.10\,s, the median first-word estimate 0.12\,s, and the median Cachegrind time 0.0015\,s. Their time is process and interpreter start-up, which the first-word mean absorbs; Cachegrind time counts only the command's own work, and the measured floor $d_0=0.09$\,s covers the difference.
 
-\textbf{Commands that do more work.} For the 95 commands of at least 1\,s, medians are 1.45\,s measured, 0.41\,s first-word and 4.55\,s M4. The first-word mean is negatively rank-correlated with duration in this group ($-0.251$), because commands that start with \texttt{ls} or \texttt{python} get the same estimate regardless of their arguments. M4 keeps $\rho=0.697$ (Table~\ref{tab:rho}, Fig.~\ref{fig:scatter}).
+\textbf{Long commands are work.} For the 95 commands of at least one second, the median duration is 1.4\,s, the median first-word mean 0.41\,s, and the median Cachegrind time 4.5\,s. The first-word mean reverses order ($\rho=-0.25$) because commands starting with \cmd{python} or \cmd{ls} share an estimate whatever their arguments do; Cachegrind time keeps $\rho=0.70$ (Table~\ref{tab:rho}, Fig.~\ref{fig:scatter}).
 
-\textbf{Where M4 overestimates.} Test runners and package installs run far more instructions under Valgrind than their native time suggests: two \texttt{pytest -q -x} runs took 5.19\,s and 4.92\,s and M4 gave 262.55\,s and 135.45\,s (Table~\ref{tab:rows}). Simulated cycles are not native time~\cite{akram2019survey}, and these commands are where the two separate most.
+\textbf{Under Continuum's 2\,s rule.} Of the 13 commands longer than 2\,s, the first-word mean placed 3 above the threshold and Cachegrind time all 13. Of the 6,335 others, they placed 6,285 and 6,245 below it.
 
-\textbf{Static code metrics.} M1--M3 and M6 are negatively rank-correlated with duration. They count code text: on the 1,848 \texttt{nl} and 582 \texttt{sed} calls they measure the size of the file being printed, which is large, while these calls are fast.
+\textbf{Where Cachegrind time overestimates.} All 28 test-runner and install commands (\cmd{pytest}, \cmd{pip install}) of at least one second received a Cachegrind time above their duration, with a median ratio of 2.4 and a maximum of 51: one \cmd{pytest -q -x} run took 5.2\,s and was estimated at 260\,s. We have not yet isolated the cause; simulated cycles track native time only approximately~\cite{akram2019survey}, and an instrumented run can take a different path, e.g., when \cmd{-x} stops at a different test.
 
-\section{Conclusion and Next Steps}
-Instruction-level work orders tool-call durations better than a first-word history, most clearly on the commands long enough to matter for KV-cache pinning. Next: a cheaper pre-call estimate of $W$ than full Valgrind execution, a correction for test runners and installs, and an end-to-end job-completion-time study inside Continuum's TTL.
+\textbf{Static code metrics order by text size.} The four static estimators correlate negatively with duration: they rank \cmd{nl} and \cmd{sed} reads of large files high, and those finish in about 0.1\,s.
 
-\textbf{Artifact.} Per-command measurements, predictors and the replay pipeline will be open-sourced on acceptance.
+\section{Limitations and Next Steps}\label{sec:next}
+Durations come from one machine, agent, and model. Cachegrind time executes the command, so it shows how much of duration work explains; it is not yet a pre-call estimate. Next, we will obtain $W$ before the call from earlier calls with the same command and arguments and from static analysis, correct the test-runner overestimate, and measure job completion time with the estimate inside Continuum's time-to-live. Data, estimators, and pipeline will be released on acceptance.
 
-\textbf{Acknowledgments.} Generative AI tools helped write analysis code and draft this text; the authors checked all numbers against the data.
+\textbf{Acknowledgments.} Generative AI tools assisted with analysis code and drafting; the authors checked every number against the data.
 
 \begin{thebibliography}{99}\scriptsize\setlength\itemsep{-1pt}
-\bibitem{kwon2023vllm} W.~Kwon, Z.~Li, S.~Zhuang, Y.~Sheng, L.~Zheng, C.~H.~Yu, J.~E.~Gonzalez, H.~Zhang, I.~Stoica, ``Efficient memory management for large language model serving with PagedAttention,'' SOSP, 2023.
 \bibitem{zheng2024sglang} L.~Zheng et al., ``SGLang: Efficient execution of structured language model programs,'' NeurIPS, 2024.
+\bibitem{kwon2023vllm} W.~Kwon, Z.~Li, S.~Zhuang, Y.~Sheng, L.~Zheng, C.~H.~Yu, J.~E.~Gonzalez, H.~Zhang, I.~Stoica, ``Efficient memory management for large language model serving with PagedAttention,'' SOSP, 2023.
 \bibitem{abhyankar2024infercept} R.~Abhyankar et al., ``InferCept: Efficient intercept support for augmented large language model inference,'' ICML, 2024.
 \bibitem{li2025continuum} H.~Li et al., ``Continuum: Efficient and robust multi-turn LLM agent scheduling with KV cache time-to-live,'' arXiv:2511.02230, 2025.
 \bibitem{tokencake2025} ``TokenCake: A KV-cache-centric serving framework for multi-agent applications,'' arXiv:2510.18586, 2025.
