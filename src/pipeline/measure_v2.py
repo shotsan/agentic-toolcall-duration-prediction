@@ -32,8 +32,11 @@ DATA = ROOT / "data"
 import json, re, shlex, subprocess, sys, time
 from collections import defaultdict
 
-OUT = DATA / "measure_v2.jsonl"
-CPUS = "0-15"            # P-cores of the i7-13700F (cpu_core PMU)
+import os
+OUT = DATA / os.environ.get("MV2_OUT", "measure_v2.jsonl")
+CPUS = os.environ.get("MV2_CPUS", "0-15")   # P-cores of the i7-13700F (cpu_core PMU)
+PHASES = tuple(os.environ.get("MV2_PHASES", "native,cachegrind").split(","))
+REVERSE = os.environ.get("MV2_REVERSE") == "1"
 NATIVE_TIMEOUT = 600
 CG_TIMEOUT = 5400
 EVENTS = ("cpu_core/instructions/,cpu_core/instructions/u,cpu_core/cycles/,"
@@ -72,10 +75,14 @@ def load_cmds():
 
 
 def done_phases():
+    """Phases finished by any worker (all data/measure_v2*.jsonl files)."""
     s = set()
-    if OUT.exists():
-        for l in open(OUT):
-            r = json.loads(l)
+    for f in DATA.glob("measure_v2*.jsonl"):
+        for l in open(f):
+            try:
+                r = json.loads(l)
+            except json.JSONDecodeError:
+                continue
             if r.get("phase_done"):
                 s.add((r["instance_id"], r["phase"]))
     return s
@@ -201,10 +208,12 @@ def main():
     count = int(sys.argv[2]) if len(sys.argv) > 2 else 10**9
     by = load_cmds()
     insts = list(by)[start:start + count]
-    done = done_phases()
+    if REVERSE:
+        insts = insts[::-1]
     out = open(OUT, "a")
     for i, iid in enumerate(insts):
-        todo = [p for p in ("native", "cachegrind") if (iid, p) not in done]
+        done = done_phases()          # re-read: another worker may have finished it
+        todo = [p for p in PHASES if (iid, p) not in done]
         if not todo:
             continue
         img = image(iid)

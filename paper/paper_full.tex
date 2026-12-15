@@ -1,0 +1,279 @@
+\documentclass[conference,10pt]{IEEEtran}
+\usepackage{booktabs,graphicx,amsmath,xcolor}
+\usepackage[hidelinks]{hyperref}
+\pagestyle{plain}
+\setlength{\textfloatsep}{8pt plus 2pt}
+\newcommand{\cmd}[1]{\texttt{#1}}
+\input{numbers.tex}
+
+\title{Read the Command, Not the Tool Name:\\Measuring the Work Behind Agent Tool-Call Durations}
+\author{\IEEEauthorblockN{Anonymous Author(s)}}
+
+\begin{document}
+\maketitle
+{\centering\small\PartialFlag\par}
+
+\begin{abstract}
+An LLM agent pauses its conversation whenever it runs a tool, and while it waits, its saved model context, the KV cache, occupies GPU memory. The serving system must decide at the start of each tool call whether to keep that cache or free it, and the better choice depends on how long the call will run. Serving systems estimate this duration from fixed timeouts, the time already elapsed, the tool's past durations, or values the caller declares; none of these estimates reads what the command will do, and no public data records how long individual agent commands take and how much work they perform. We build a framework that replays agent shell commands in their original containers and records, for each command, its wall-clock duration, its native instruction and cycle counts, and its instruction-level work under Cachegrind, process by process. Applied to \CmdsAll{} commands that GPT-5 issued through mini-swe-agent on \TasksAll{} SWE-bench Verified tasks, it shows that commands of at least one second are \LongShareCount\% of commands but \LongShareTime\% of tool time, and that the duration of commands sharing a first word spans more than an order of magnitude. Cachegrind's instruction count matches the native count with a median ratio of \ValRatioMedian{} and Spearman correlation \ValRho. Duration estimates built from this work rank durations with Spearman $\rho=\RhoCachegrindtime$, against \RhoToolnamehistory{} for the per-tool history that current systems use. We release the framework, the dataset, and the estimators.
+\end{abstract}
+
+\section{Introduction}
+LLM agents do much of their work through tools. A coding agent reads files, edits them, and runs tests by issuing shell commands, and between commands it asks the model what to do next. Each model turn starts from the conversation so far, and the serving engine keeps that conversation's intermediate state, the \emph{KV cache}, in GPU memory so the next turn does not have to recompute it~\cite{kwon2023vllm,zheng2024sglang}. While a tool runs, the model is idle, but the cache still occupies memory.
+
+The serving system therefore faces a decision every time a tool call begins. It can keep the cache in GPU memory, which we call \emph{pinning}, so the next turn starts at once; or it can free the memory for other requests and pay to recompute or reload the cache when the tool returns. Pinning wastes memory if the call is long; freeing wastes computation and adds delay if the call is short. Which choice is cheaper depends on how long the call will run, and the system must estimate that before the call has produced any output.
+
+Serving systems already make this estimate, from a range of signals. Some keep the cache for a fixed time~\cite{li2025continuum,adaptivekv2026}; some assume a call will run as long again as it has already run~\cite{abhyankar2024infercept}; some average the past durations of the same tool~\cite{li2025continuum,shahout2025lamps,tokencake2025} or of calls with similar arguments~\cite{cachewise2026}; some ask the caller to declare a duration~\cite{tokencake2025}; others avoid a per-call estimate and observe the engine instead~\cite{mori2026,thunderagent2026}, or read the tool's own progress once it runs~\cite{asktool2026}. Section~\ref{sec:bg-signals} reviews these signals.
+
+These estimates have one thing in common: none of them reads what the command will do. That matters because a single tool covers very different amounts of work. A study of Claude Code sessions reports that its Bash calls range from milliseconds to minutes and that calls longer than one minute are 4.9\% of calls but 92\% of tool time~\cite{tracelab2026}. In our data, \cmd{ls -la} takes \LsLaMedian\,s at the median, while \cmd{ls -la} followed by a walk of the repository tree takes \LsMax\,s; both begin with \cmd{ls}, so any estimate keyed on the tool name treats them alike. We use these two commands as a running example.
+
+The obstacle to doing better is a missing measurement. To test whether an estimate that reads the command is any better, one needs each command's duration and the work it performs, measured in the environment where the agent ran it: the same repository, with the agent's earlier edits applied, the same installed packages, and every child process included. Agent trajectories record the commands but not their work, and systems papers evaluate end-to-end serving rather than the estimate itself. BHive faced the same gap for basic-block performance models and closed it with a profiler, a dataset, and a systematic evaluation~\cite{chen2019bhive}; we follow its structure.
+
+Our approach is to model a command's duration as the work it performs divided by the speed of the machine. We obtain the work in two independent ways: native hardware counters, which count the instructions and cycles the command executes on the real CPU, and Cachegrind, which runs the command on a simulated CPU and reports its instructions, cache misses, and branch mispredictions for every process it starts~\cite{nethercote2007valgrind}. The first gives ground truth for the work; the second gives a per-process breakdown that a serving system could store and reuse.
+
+This paper makes four contributions.
+\begin{itemize}\setlength\itemsep{1pt}
+\item \textbf{A replay and measurement framework} that runs each agent command in its task's container, in the agent's order, pinned to one core type, and records duration, native counters, and per-process Cachegrind counts. We describe three pitfalls that silently corrupt a naive version and validate the framework by comparing its two measurements of work (\S\ref{sec:framework}).
+\item \textbf{A dataset and its characterization}: \CmdsAll{} commands from \TasksAll{} SWE-bench Verified tasks, with duration and work for each. We show how tool time concentrates in few commands, how widely durations vary within a first word, and how much of duration CPU work explains (\S\ref{sec:char}).
+\item \textbf{An evaluation of duration estimators} that compares tool-name and argument history with six work estimators, overall, on commands of at least one second, against Continuum's 2\,s pinning threshold, and per command category (\S\ref{sec:eval}).
+\item \textbf{An account of where work and duration separate}, using the native counters to locate the cause: test runners, installs and builds, and the gap between simulated and native cycles (\S\ref{sec:eval-gap}).
+\end{itemize}
+
+In brief, commands of at least one second are \LongShareCount\% of the \CmdsEval{} commands and \LongShareTime\% of their total duration. Native cycles divided by the clock rank durations with $\rho=\RhoNativeAll$, which bounds how well any work-based estimate can do on this machine. Cachegrind time reaches $\rho=\RhoCachegrindtime$, against \RhoToolnamehistory{} for tool-name history and \RhoArgumenthistory{} for argument history.
+
+\section{Background}\label{sec:bg}
+This section gives the three pieces of background the rest of the paper relies on: the retention decision, the signals serving systems use to estimate tool-call duration, and the tools that measure a program's work.
+
+\subsection{The retention decision}
+An agent's request to the model grows with every turn, because it contains the whole conversation, including every tool's output. Before generating a reply, the engine must process this context, a step called \emph{prefill}, and it stores the result as the KV cache. Reusing a cached prefix skips that computation~\cite{zheng2024sglang}, and agent turns share almost their entire prefix with the turn before.
+
+Keeping the cache across a tool call costs memory for the duration of the call. Engines such as vLLM manage GPU memory in blocks and free a request's blocks when it finishes and others are waiting~\cite{kwon2023vllm}. An agent's request does finish when it emits a tool call, so the default policy frees the cache, and the next turn repeats the prefill of a context that, in coding agents, often holds tens of thousands of tokens~\cite{tracelab2026}.
+
+Freeing the cache costs computation and delay when the call returns. The engine must either recompute the prefix or reload it from host memory, and in a busy engine the returning request may also wait in a queue. A short call therefore favors pinning and a long call favors freeing, and a retention policy needs the call's duration, or at least whether it will be short or long, when the call starts.
+
+\subsection{How serving systems estimate tool-call duration}\label{sec:bg-signals}
+Table~\ref{tab:signals} groups prior systems by the signal their estimate uses, following the ordering of Liu et al.~\cite{asktool2026}. The signals differ in what they can see. A fixed timeout sees nothing about the call. Elapsed time sees only how long the call has run so far. Per-tool and argument history see the tool's past. A declared duration sees what the caller believes. Engine observation sees memory occupancy and idleness, and live progress sees the running tool's own report.
+
+\begin{table}[t]
+\centering\footnotesize
+\caption{Signals that serving systems use to estimate tool-call duration. Every estimate available before the call reads the tool's identity, its history, a declared value, or the engine's state; none reads the command's work.}
+\label{tab:signals}
+\setlength\tabcolsep{3pt}
+\begin{tabular}{p{1.9cm}p{2.3cm}p{3.8cm}}
+\toprule
+Signal & Systems & How the estimate is formed\\
+\midrule
+Fixed timeout & Continuum code~\cite{li2025continuum,adaptivekv2026} & Pin for 2\,s\\
+Elapsed time & InferCept~\cite{abhyankar2024infercept} & Remaining time equals time so far\\
+Per-tool history & Continuum, LAMPS, TokenCake~\cite{li2025continuum,shahout2025lamps,tokencake2025} & Mean or distribution of past durations of the same tool or API\\
+Argument history & CacheWise~\cite{cachewise2026} & Durations of calls with similar name and arguments, clustered\\
+Declared & TokenCake~\cite{tokencake2025} & Caller states a duration\\
+Engine state & MORI, ThunderAgent~\cite{mori2026,thunderagent2026} & Idleness, phase markers; no per-call estimate\\
+Live progress & Ask the Tool~\cite{asktool2026} & Tool reports progress while it runs\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Two observations from this literature shape our study. First, the systems that refine their estimate report gains from doing so: CacheWise's session completion time falls by up to 19\% as its estimate moves from a global mean to tool names and then to argument clusters~\cite{cachewise2026}, and InferCept's elapsed-time estimate reaches 93\% of the performance of an oracle that knows every duration~\cite{abhyankar2024infercept}. Second, the systems report that duration varies within a tool: ThunderAgent attributes cache thrashing to incorrect time-to-live estimates for unpredictable tools~\cite{thunderagent2026}, and MORI observes that a shell command may take hundreds of milliseconds or a test run several minutes~\cite{mori2026}.
+
+\subsection{Measuring a program's work}
+Hardware performance counters measure work directly on the CPU. Linux's \cmd{perf} counts, for a set of processes, the instructions they retire, the cycles they consume, and the CPU time they use. The count can be restricted to one container by attaching it to the container's control group, and to user-mode code by excluding kernel events.
+
+Cachegrind measures work by simulation~\cite{nethercote2007valgrind}. It runs a program on a synthetic CPU built by the Valgrind framework, counts every instruction, simulates the caches and a branch predictor, and writes one result file per process when told to follow child processes. It is deterministic and records which process did what, at the cost of running programs tens of times slower than native.
+
+Modern desktop CPUs mix two core types, and this affects both measurements. Our Intel i7-13700F has eight performance cores (16 hardware threads, up to 5.1--5.2\,GHz) and eight efficiency cores (up to 4.1\,GHz), each with its own counters. A command that the operating system places on an efficiency core runs at a lower clock and is counted by a different counter set, so a measurement must fix the core type.
+
+\section{Measurement Framework}\label{sec:framework}
+This section describes how we obtain, for every agent command, a duration and two measurements of its work that we can trust. We first state what a faithful measurement requires, then describe the workload and the two measurement passes, then report three pitfalls that a straightforward implementation falls into, and finally validate the framework by comparing its two measurements of work.
+
+\subsection{Requirements}
+A faithful measurement must reproduce the conditions under which the agent ran the command. The command must run in its task's own environment, because the same \cmd{pytest} takes seconds in one repository and minutes in another. It must run after the agent's earlier commands, because those commands create files and edit code that later commands read. It must count every process the command starts, because a shell command often does its work in a child, such as the Python interpreter that \cmd{pytest} launches. And it must run on a fixed core type, because duration and counters differ between core types.
+
+\subsection{Workload}
+We use the public trajectories of GPT-5 running mini-swe-agent on SWE-bench Verified, as submitted to the SWE-bench bash-only leaderboard on 2025-08-07. SWE-bench Verified is a set of 500 GitHub issues from 12 Python projects, each paired with a Docker image that contains the repository and its dependencies~\cite{jimenez2024swebench}. Mini-swe-agent gives the model a single tool, a bash shell, so every tool call is a shell command. The trajectories cover \TasksAll{} tasks and \CmdsAll{} distinct commands. This is the agent and benchmark that Continuum evaluates~\cite{li2025continuum}, and its commands were also replayed by Liu et al.~\cite{asktool2026}.
+
+\subsection{Duration}
+For each task we start one container from its SWE-bench image and replay the task's commands in the agent's order, recording each command's wall-clock duration. We stop a command after 119\,s; \CmdsTimeout{} commands reached this limit and are excluded, leaving \CmdsEval{} commands. These durations are the ground truth for every comparison in this paper.
+
+\subsection{Native work}
+A second pass replays each task in a fresh container restricted to the performance cores. For every command, \cmd{perf stat} counts, over all processes in the container's control group, the performance-core instructions and cycles in user and kernel mode, the branch misses, and the CPU time. Because the counters cover the whole control group, they include every child process the command starts.
+
+\subsection{Simulated work}
+A third pass replays each task in another fresh container under Cachegrind, following child processes, with a separate output directory per command. For every process it records the instructions executed $I$, last-level cache misses $M_{LL}$, branch mispredictions $M_{br}$, and the parent process, so the result is a tree of processes with the work of each. Cachegrind runs without a time limit, so long commands complete.
+
+\subsection{Three pitfalls}
+Our first implementation produced plausible-looking numbers that were wrong, for three reasons. Each is easy to miss because every run still completes and reports numbers.
+
+\textbf{Quoting changes the command.} Passing a command to \cmd{bash -lc} inside double quotes lets the outer shell expand \cmd{\$} and backslashes before the inner shell sees them. This altered 1,648 of \CmdsAll{} commands. In one task it changed an agent's Python heredoc so that an edit produced a malformed file, and the subsequent \cmd{pytest} stopped at an \cmd{IndentationError} after executing a thirtieth of the instructions it executes natively. Single-quoting the command with \cmd{shlex.quote} reproduces 6,392 commands exactly; the other two differ by a trailing character.
+
+\textbf{A timed-out run leaks into the next command.} When a command under Cachegrind exceeds a time budget, killing the \cmd{docker exec} client leaves the instrumented processes running inside the container. They keep writing their result files, and the next command's measurement absorbs them. In our first run, \cmd{rm -rf tmp\_test}, which takes 0.10\,s, was credited with 5.7\,s of work after a \cmd{pytest} that had timed out. We now kill every process in the container except its init process after each command, give each command its own output directory, and remove the time budget.
+
+\textbf{The scheduler places commands on efficiency cores.} Without pinning, Linux ran short commands on efficiency cores, where the performance-core counters record nothing. We restrict every container to the performance cores, so that one counter set and one clock describe every command.
+
+\subsection{Validation}
+The framework measures work twice, so the two measurements can check each other. Cachegrind counts the instructions of user code, which corresponds to the user-mode instructions that \cmd{perf} counts. Figure~\ref{fig:validate} compares the two for the \CmdsMeas{} commands measured so far. The ratio of Cachegrind to native instructions has a median of \ValRatioMedian{}, with 80\% of commands between \ValRatioPTen{} and \ValRatioPNinety, and the Spearman correlation across commands is \ValRho. We have not yet attributed the remaining gap; because it varies little across commands, it scales estimates rather than reorders them.
+
+\begin{figure}[t]
+\centering\includegraphics[width=\columnwidth]{fig_validate.pdf}
+\caption{The framework's two measurements of work agree. Each dot is one command; the dashed line marks equal counts. Cachegrind counts \ValRatioMedian{} of the native user-mode instructions at the median, with Spearman correlation \ValRho.}
+\label{fig:validate}
+\end{figure}
+
+\section{What Agent Commands Do}\label{sec:char}
+Before evaluating estimators, we characterize the workload they face. This section shows where tool time goes, how much durations vary among commands that look alike, what the main kinds of command are, and how much of a command's duration its CPU work explains.
+
+\textbf{Tool time is concentrated in few commands.} Most commands are short: the median duration is \DurMedian\,s, the 90th percentile \DurPNinety\,s, and \ShortShareCount\% of commands finish within 0.2\,s. The \NLong{} commands that run for at least one second are \LongShareCount\% of commands but account for \LongShareTime\% of total duration (Figure~\ref{fig:cdf}). An estimator's usefulness to a retention policy is decided mostly by these few long commands.
+
+\begin{figure}[t]
+\centering\includegraphics[width=\columnwidth]{fig_cdf.pdf}
+\caption{Most commands are short, but long commands hold much of the tool time. Commands of at least one second (gray line) are \LongShareCount\% of commands and \LongShareTime\% of total duration.}
+\label{fig:cdf}
+\end{figure}
+
+\textbf{Commands that share a first word differ widely in duration.} The \NLs{} commands that begin with \cmd{ls} run from \LsMin\,s to \LsMax\,s, the \NPytest{} that begin with \cmd{pytest} from \PytestMin\,s to \PytestMax\,s, and the \NPython{} that begin with \cmd{python} from \PythonMin\,s to \PythonMax\,s. The spread comes from what follows the first word: which directory a listing walks, which tests run, which script executes. A first word identifies the program, not the work.
+
+\textbf{Five kinds of command account for nearly all calls.} We group commands by what they do (Table~\ref{tab:cats}). Reads, which print or search files, are the majority and almost all short. Edits rewrite files with \cmd{sed -i}, heredocs, or patches. Python scripts are ad hoc programs the agent writes to reproduce an issue or check a fix. Tests run the project's test suite, and installs and builds run \cmd{pip} or compile the package. Tests are a small share of commands but the largest share of tool time.
+
+\begin{table}[t]
+\centering\footnotesize
+\caption{Command categories. Tests are a small fraction of commands and the largest share of tool time.}
+\label{tab:cats}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lrrrrr}
+\toprule
+Category & Commands & Median (s) & p99 (s) & Time & $\geq$1\,s\\
+\midrule
+\TabCategories
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\textbf{Short commands are mostly start-up work.} A command such as \cmd{ls -la} executes about \TrivIns{} billion instructions natively, although listing a directory takes a few hundred thousand. Most of it is start-up: each command runs in a login shell, and the SWE-bench images activate a conda environment at login. Under Cachegrind, that activation alone executes a median of \CondaIr{} billion instructions per command, measured in \CondaTasks{} tasks. Start-up of this kind repeats for every command, which is why commands that do little take about \TrivDur\,s regardless of their first word.
+
+\textbf{CPU work explains most, but not all, of duration.} On the measured commands, native cycles divided by the clock rank durations with $\rho=\RhoNativeAll$ overall and \RhoNativeLong{} on commands of at least one second. The remainder is time the command spends not computing on one core: waiting for the disk or network, or computing on several cores at once. The ratio of CPU time to wall time has a median of \ParMedian, and \ParAboveOneFive{} commands use more than 1.5 cores on average. Native cycles are the exact work of the replayed run, so $\rho=\RhoNativeAll$ is a reference for what a work-based estimate can reach on this machine when it converts work to time with a single clock rate.
+
+\section{Duration Estimators}\label{sec:est}
+We compare two families of estimators: history estimators, which stand for what serving systems use today, and work estimators, which read the command. This section defines each precisely enough to reimplement; none of them is trained or fitted to measured durations.
+
+\textbf{History estimators.} \emph{Tool-name history} estimates a command's duration as the mean duration of all earlier commands with the same first word, which is the per-tool statistic of Continuum and LAMPS~\cite{li2025continuum,shahout2025lamps}. \emph{Argument history} does the same with the first two words as the key, a simple stand-in for CacheWise's clustering of tool names and arguments~\cite{cachewise2026}. Both process commands in task order and fall back to the running mean of all earlier commands for an unseen key. They see each command's duration only after it has run, as a serving system would.
+
+\textbf{Static estimators.} Four estimators read the code a command will run without executing it. \emph{Bytecode count} is the number of CPython bytecode instructions in the Python code the command runs, or the size of the file it reads for commands such as \cmd{nl} and \cmd{sed}; \emph{weighted bytecode} weights each opcode by a cost class; \emph{complexity class} is the loop-nesting depth of the code~\cite{baik2024codecomplex}; and \emph{WCET bound} multiplies worst-case loop iterations by the cost of the loop body~\cite{wilhelm2008wcet}. Their outputs are counts rather than seconds.
+
+\textbf{Cachegrind time.} This estimator converts the simulated work of \S\ref{sec:framework} to seconds. It charges one cycle per instruction, 100 cycles per last-level cache miss, and 15 cycles per branch misprediction, sums over all processes, $W = \sum_p (I_p + 100\,M_{LL,p} + 15\,M_{br,p})$, and divides by the measured performance-core clock $f=5.1$\,GHz. The cycle costs are first-order textbook values, not fitted. A variant, \emph{Cachegrind instructions/$f$}, drops the miss and mispredict terms.
+
+\textbf{Mispredict count.} This estimator is the total number of branch mispredictions $\sum_p M_{br,p}$ from Cachegrind's branch simulator. It is a count, compared by rank.
+
+\section{Evaluation}\label{sec:eval}
+This section asks how well each estimator orders commands by duration, and whether it places long commands on the right side of a pinning threshold. We first state the metrics, then report results overall, on long commands, and per category, and finally examine where work and duration separate.
+
+\subsection{Metrics}
+A retention policy mainly needs to tell long calls from short ones, so our primary metric is rank agreement. The Spearman correlation $\rho$ between an estimate and the measured duration is 1 when the estimate orders every pair of commands the same way as their durations, 0 when the order is unrelated, and negative when it tends to reverse. BHive uses the related Kendall's tau for the same reason~\cite{chen2019bhive}, and work on scheduling LLM requests shows that ordering, not exact values, is what a scheduler needs~\cite{fu2024ltr}. Our second metric applies Continuum's rule of pinning when the estimate is at most 2\,s: among the commands that ran longer than 2\,s, how many does each estimate place above 2\,s, and among the rest, how many below. Both metrics use measured durations only; we do not define a separate deviation score.
+
+\subsection{Overall}
+Table~\ref{tab:main} reports both metrics on the \CmdsMeas{} commands with measurements. History estimators order durations with $\rho=\RhoToolnamehistory$ (tool name) and \RhoArgumenthistory{} (arguments). Cachegrind time reaches \RhoCachegrindtime, against the reference of \RhoNativeAll{} set by native cycles in \S\ref{sec:char}. Because most commands are short, these overall values are dominated by how estimators order short commands; the distinctions that matter for retention lie among the long ones.
+
+\begin{table}[t]
+\centering\footnotesize
+\caption{Spearman $\rho$ with measured duration, and placement relative to Continuum's 2\,s threshold. Estimators reported in counts have no placement.}
+\label{tab:main}
+\setlength\tabcolsep{2.5pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lrrrrr}
+\toprule
+ & & \multicolumn{2}{c}{Spearman $\rho$} & $>$2\,s placed & $\leq$2\,s placed\\
+Estimator & Commands & all & $\geq$1\,s (\MeasLong) & above (of \MeasLongTwo) & below (of \MeasShortTwo)\\
+\midrule
+\TabMain
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\subsection{Long commands}
+Commands of at least one second are the ones a retention policy must classify correctly. Among the \MeasLong{} measured commands of at least one second, tool-name history has $\rho=\RhoLongToolnamehistory$ and argument history \RhoLongArgumenthistory, while Cachegrind time has \RhoLongCachegrindtime. History averages each long command with the many short commands that share its key, so its estimate for a long command stays near the short commands' durations (Figure~\ref{fig:scatter}). Of the \MeasLongTwo{} commands longer than 2\,s, tool-name history places \AboveToolnamehistory{} above the threshold and Cachegrind time \AboveCachegrindtime. Adding a start-up floor of 0.1\,s to Cachegrind time \FloorNoChange{} this count.
+
+\begin{figure}[t]
+\centering\includegraphics[width=\columnwidth]{fig_scatter.pdf}
+\caption{Estimate against duration for each measured command. Red: duration of at least one second. Tool-name history keeps long commands near the per-tool mean; Cachegrind time rises with duration. Shaded: estimate at most 2\,s.}
+\label{fig:scatter}
+\end{figure}
+
+\subsection{Per category}
+Ranking within a category removes the easy distinction between, say, a file read and a test run, and asks whether an estimator orders similar commands. Table~\ref{tab:percat} reports $\rho$ within each category with at least ten measured commands. Tests have the widest range of durations (Table~\ref{tab:cats}), so they test most directly whether an estimator can order commands of the same kind.
+
+\begin{table}[t]
+\centering\footnotesize
+\caption{Spearman $\rho$ within each command category.}
+\label{tab:percat}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lrrrr}
+\toprule
+Category & Commands & Tool-name & Argument & Cachegrind\\
+\midrule
+\TabPerCat
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\subsection{Where work and duration separate}\label{sec:eval-gap}
+Cachegrind time assumes that a command computes on one core, one instruction per cycle, at 5.1\,GHz. The native counters show where commands depart from each part of that assumption.
+
+\textbf{Simulated cycles differ from native cycles.} The cycle model estimates \CycModelRatio{} times the native user-mode cycles at the median, with Spearman \CycModelRho{} between the two. The performance cores retire a median of \IPCMedian{} instructions per cycle rather than one, and they ran at a median of \GHzMedian\,GHz rather than 5.1\,GHz. The two effects act in opposite directions.
+
+\textbf{Test runners.} For the \TestN{} test commands of at least one second, Cachegrind time is \TestRatio{} times the duration at the median, and their CPU time is \TestPar{} times their wall time. Summing work over processes is correct for a command whose processes run one after another and overcounts one whose processes run in parallel; the process tree records parent and child but not overlap.
+
+\textbf{Installs and builds.} For the \InstN{} install and build commands of at least one second, CPU time is \InstWorkShare{} of wall time at the median. Time a command spends waiting, for example for a package download, is not CPU work, and no count of executed instructions includes it.
+
+\textbf{Static code metrics order by text size.} The four static estimators correlate negatively with duration (Table~\ref{tab:main}). Most commands they score are reads such as \cmd{nl} and \cmd{sed -n}, for which they measure the size of the file printed; large files print quickly, while short scripts that import heavy packages run long. Counting the code a command contains is not the same as counting the work it performs.
+
+\section{Related Work}\label{sec:related}
+\textbf{Serving systems for agents.} The systems in Table~\ref{tab:signals} decide what to do with an idle agent's KV cache, and their policies consume a duration estimate or replace it with observation. InferCept chooses per interception between preserving, discarding, and swapping context~\cite{abhyankar2024infercept}; Continuum pins with a time-to-live~\cite{li2025continuum}; TokenCake schedules offload and prefetch around declared and averaged durations~\cite{tokencake2025}; CacheWise orders evictions by predicted reuse time~\cite{cachewise2026}; MORI ranks programs by idleness~\cite{mori2026}; and ThunderAgent and conversation-level scheduling act on observed program state~\cite{thunderagent2026,ding2026observation}. Our work does not propose a policy. It supplies a measured account of what determines tool-call duration and an estimate that any of these policies could consume in place of history.
+
+\textbf{Live progress.} Liu et al.\ show that a running tool often reports its progress and that reading it gives accurate remaining-time estimates late in a call: at 90\% of a call the median deviation is under 10\% of the duration, against 80\% for the best history predictor~\cite{asktool2026}. Their signal exists only after the call starts, while the retention decision we study is taken at the start, so the two are complementary. They also observe that leaderboard commands replayed on an idle sandbox finish faster than recorded, which applies to our replayed durations as well (\S\ref{sec:disc}).
+
+\textbf{Characterizing agent workloads.} TraceLab~\cite{tracelab2026} and MORI~\cite{mori2026} characterize production coding-agent sessions and report heavy-tailed tool durations that vary within a tool. TraceLab concludes that latency prediction should use the semantics of the requested operation, not just the tool name. Our dataset provides that semantics for shell commands in the form of measured work, process by process.
+
+\textbf{Validating performance models.} BHive built a profiler and a dataset to validate basic-block throughput models against measurement and found that even the best models it evaluated differ from measured throughput by more than 20\% on some blocks~\cite{chen2019bhive}; uiCA later used it to build a more accurate model~\cite{abel2022uica}, and learned models such as Ithemal~\cite{mendis2019ithemal} were evaluated on it. WCET analysis bounds execution time statically~\cite{wilhelm2008wcet}, and regression language models predict runtime from program text~\cite{akhauri2025rlm}. These target loops or single programs; our framework plays BHive's role for whole agent commands, which start interpreters, spawn processes, and touch the file system and network.
+
+\textbf{Length prediction for LLM scheduling.} A parallel line of work predicts the output length of LLM requests so that schedulers can run short requests first, and finds that predicting the order of requests is easier and as useful as predicting exact lengths~\cite{fu2024ltr}. We adopt the same rank-based view for tool calls.
+
+\section{Discussion and Limitations}\label{sec:disc}
+\textbf{One machine, one agent, one model.} All measurements come from one Intel i7-13700F, one agent (mini-swe-agent), and one model's trajectories (GPT-5). Work counts transfer across machines with the same instruction set; the clock and instructions per cycle do not, and would need to be measured on each target.
+
+\textbf{Replayed, idle durations.} Our durations come from replaying commands on an otherwise idle machine. A production sandbox shares its host and may run commands more slowly; Liu et al.\ found that restricting a sandbox's CPU quota changed replayed durations little, but contention from neighbors did~\cite{asktool2026}. Work is a property of the command and does not change with contention, which is one reason to separate it from the machine's rate.
+
+\textbf{Core placement of the ground truth.} The durations were recorded before we pinned containers to performance cores, while the native counters were recorded with pinning. Short commands that ran on efficiency cores in the duration pass may appear slower than their counted work suggests.
+
+\textbf{Obtaining work before the call.} Cachegrind obtains a command's work by running it. A serving system would obtain it from work recorded for earlier commands on the same files, which agents repeat often (the same \cmd{pytest} after each edit), and from static analysis of the code the command will run. The dataset makes it possible to measure how well such reuse would work, which we leave to future work.
+
+\textbf{No end-to-end experiment yet.} We evaluate the estimate itself, not the job completion time of a serving system that uses it. Following the systems in Table~\ref{tab:signals}, the next step is to replay these durations through a serving engine with each estimator and with an oracle that knows every duration.
+
+\section{Conclusion}
+Serving systems decide what to do with an idle agent's KV cache based on how long its tool call will run, and they estimate that duration from the tool's name, history, or the engine's state. We built a framework that measures, for each agent command, its duration and its work, validated its two measurements of work against each other, and applied it to \CmdsAll{} commands from \TasksAll{} SWE-bench Verified tasks. Tool time concentrates in the few commands of at least one second, durations vary widely within a first word, and the command's CPU work explains most of its duration. The framework, the dataset, and the estimators will be released on acceptance.
+
+\section*{Acknowledgments}
+Generative AI tools assisted with analysis code and with drafting and editing this text. The authors checked every number against the measured data.
+
+\begin{thebibliography}{99}\footnotesize
+\bibitem{kwon2023vllm} W.~Kwon, Z.~Li, S.~Zhuang, Y.~Sheng, L.~Zheng, C.~H.~Yu, J.~E.~Gonzalez, H.~Zhang, I.~Stoica, ``Efficient memory management for large language model serving with PagedAttention,'' SOSP, 2023.
+\bibitem{zheng2024sglang} L.~Zheng, L.~Yin, Z.~Xie, C.~Sun, J.~Huang, C.~H.~Yu, S.~Cao, C.~Kozyrakis, I.~Stoica, J.~E.~Gonzalez, C.~Barrett, Y.~Sheng, ``SGLang: Efficient execution of structured language model programs,'' NeurIPS, 2024.
+\bibitem{li2025continuum} H.~Li, R.~He, Q.~Mang, Q.~Zhang, H.~Mao, X.~Chen, H.~Zhou, H.~Zhang, A.~Cheung, J.~Gonzalez, I.~Stoica, ``Continuum: Efficient and robust multi-turn LLM agent scheduling with KV cache time-to-live,'' arXiv:2511.02230, 2025.
+\bibitem{adaptivekv2026} M.~Choi, A.~Joshi, ``Adaptive KV retention for LLM agents at human-approval timescales,'' arXiv:2608.30830, 2026.
+\bibitem{abhyankar2024infercept} R.~Abhyankar, Z.~He, V.~Srivatsa, H.~Zhang, Y.~Zhang, ``InferCept: Efficient intercept support for augmented large language model inference,'' ICML, 2024.
+\bibitem{shahout2025lamps} R.~Shahout, C.~Liang, S.~Xin, Q.~Lao, Y.~Cui, M.~Yu, M.~Mitzenmacher, ``Fast inference for augmented large language models,'' NeurIPS, 2025.
+\bibitem{tokencake2025} Z.~Bian, F.~Wu, Z.~Li, T.~Ma, Y.~Zhuo, ``TokenCake: A KV-cache-centric serving framework for LLM-based multi-agent applications,'' EuroSys, 2027.
+\bibitem{cachewise2026} S.~Tiwari, T.~Chugh, N.~Rickert, S.~Peter, R.~Mahajan, H.~Shen, ``CacheWise: Understanding workloads and optimizing KVCache management for efficiently serving LLM coding agents,'' arXiv:2606.16824, 2026.
+\bibitem{mori2026} T.~Xia, H.~Li, Z.~Li, X.~Chen, H.~Kang, Y.~Qiao, Y.~Xu, I.~Stoica, ``Idleness is relative: Exploiting tool-call idle windows for offloading in agentic systems with MORI,'' arXiv:2606.00866, 2026.
+\bibitem{thunderagent2026} H.~Kang, Z.~Li, W.~Xu, X.~Yang, Y.~Chen, J.~Wang, B.~Chen, T.~Krishna, C.~Xu, S.~Arora, ``ThunderAgent: A simple, fast and program-aware agentic inference system,'' arXiv:2602.13692, 2026.
+\bibitem{asktool2026} Y.~Liu, Y.~Zhang, F.~Li, H.~Zhang, ``Ask the tool, don't guess: Agent tool calls hold their progress, and the serving system should read it,'' arXiv:2609.18849, 2026.
+\bibitem{tracelab2026} K.~Zhu, M.~Jacob, C.~Ma, Y.~Pan, S.~Wang, A.~Krishnamurthy, B.~Kasikci, ``TraceLab: Characterizing coding agent workloads for LLM serving,'' arXiv:2606.30560, 2026.
+\bibitem{chen2019bhive} Y.~Chen, A.~Brahmakshatriya, C.~Mendis, A.~Renda, E.~Atkinson, O.~S\'ykora, S.~Amarasinghe, M.~Carbin, ``BHive: A benchmark suite and measurement framework for validating x86-64 basic block performance models,'' IISWC, 2019.
+\bibitem{nethercote2007valgrind} N.~Nethercote, J.~Seward, ``Valgrind: A framework for heavyweight dynamic binary instrumentation,'' PLDI, 2007.
+\bibitem{jimenez2024swebench} C.~E.~Jimenez, J.~Yang, A.~Wettig, S.~Yao, K.~Pei, O.~Press, K.~Narasimhan, ``SWE-bench: Can language models resolve real-world GitHub issues?'' ICLR, 2024.
+\bibitem{baik2024codecomplex} S.-Y.~Baik et al., ``CodeComplex: A time-complexity dataset for bilingual source codes,'' arXiv:2401.08719, 2024.
+\bibitem{wilhelm2008wcet} R.~Wilhelm et al., ``The worst-case execution-time problem: Overview of methods and survey of tools,'' ACM TECS, 2008.
+\bibitem{fu2024ltr} Y.~Fu et al., ``Efficient LLM scheduling by learning to rank,'' NeurIPS, 2024.
+\bibitem{ding2026observation} J.~Ding, R.~Hosseini, P.~M.~Gholami, M.~Xiang, H.~Hoffmann, ``Observation, not prediction: Conversation-level disaggregated scheduling for agentic serving,'' arXiv:2606.01839, 2026.
+\bibitem{abel2022uica} A.~Abel, J.~Reineke, ``uiCA: Accurate throughput prediction of basic blocks on recent Intel microarchitectures,'' ICS, 2022.
+\bibitem{mendis2019ithemal} C.~Mendis, A.~Renda, S.~Amarasinghe, M.~Carbin, ``Ithemal: Accurate, portable and fast basic block throughput estimation using deep neural networks,'' ICML, 2019.
+\bibitem{akhauri2025rlm} Y.~Akhauri, X.~Song, A.~Wongpanich, B.~Lewandowski, M.~S.~Abdelfattah, ``Regression language models for code,'' arXiv:2509.26476, 2025.
+\end{thebibliography}
+\end{document}
