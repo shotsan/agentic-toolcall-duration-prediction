@@ -11,3 +11,6 @@ __pycache__/
 # large intermediate (keep the key result jsonl/csv, drop bulky duplicates)
 cachegrind_scores.jsonl
 cachegrind_full.jsonl
+data/stale/*.jsonl
+data/stale/*.csv
+measure_v2.log
