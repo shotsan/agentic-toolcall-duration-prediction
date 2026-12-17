@@ -223,6 +223,7 @@ put("CycModelRho", f2(rho(m.W, m.cyc_u)))
 
 # ------------------------------------------------------------- VI. evaluation
 est = [("Tool-name history", "hist_tool", True), ("Argument history", "hist_arg", True),
+       ("Native cycles/$f$ (measured)", "native_time", True),
        ("Cachegrind time", "cg_time", True), ("Cachegrind instructions/$f$", "cg_ins_time", True),
        ("Mispredict count", "mispred", False),
        ("Bytecode count", "bytecode_count", False), ("Weighted bytecode", "weighted_bytecode", False),
@@ -252,6 +253,31 @@ put("MeasShortTwo", comma(int((~LL2).sum())))
 # d0 check: adding a 0.1 s floor does not change placement
 same = all(int(((m[c] + 0.1)[LL2] > THR).sum()) == int((m[c][LL2] > THR).sum()) for c in ("cg_time",))
 put("FloorNoChange", "does not change" if same else "changes")
+
+# long commands: parallelism and Cachegrind/native agreement
+Lm = m[m.dur >= 1]
+parL = Lm.task_s / Lm.wall_v2
+put("ParLongMedian", f"{parL.median():.1f}")
+put("ParLongAboveOneFive", comma((parL > 1.5).sum()))
+pyL = Lm[Lm.cat == "Python script"]
+put("ParPyLong", f"{(pyL.task_s / pyL.wall_v2).median():.1f}" if len(pyL) else "n/a")
+put("NPyLong", comma(len(pyL)))
+rL = Lm.ir / Lm.ins_u
+put("ValRatioLongMedian", f"{rL.median():.2f}")
+infl = Lm[rL > 2]
+put("InflN", comma(len(infl)))
+put("InflTestN", comma((infl.cat == "test").sum()))
+put("InflMaxRatio", f"{rL.max():.0f}")
+ok_long = Lm[rL <= 2]
+put("NotInflN", comma(len(ok_long)))
+put("RhoLongCgNotInfl", f2(rho(ok_long.cg_time, ok_long.dur)))
+put("RhoLongNatNotInfl", f2(rho(ok_long.native_time, ok_long.dur)))
+put("RhoLongTaskWall", f2(rho(Lm.task_s, Lm.dur)))
+mx = (Lm.cg_time / Lm.dur).idxmax() if len(Lm) else None
+if mx is not None:
+    put("CgMaxDur", f"{Lm.dur[mx]:.0f}"); put("CgMaxEst", comma(round(Lm.cg_time[mx])))
+# how often history gives a long command an estimate below 1 s
+put("HistLongBelowOne", comma((Lm.hist_tool < 1).sum()))
 
 # per category
 cat_lines = []

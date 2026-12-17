@@ -37,6 +37,8 @@ OUT = DATA / os.environ.get("MV2_OUT", "measure_v2.jsonl")
 CPUS = os.environ.get("MV2_CPUS", "0-15")   # P-cores of the i7-13700F (cpu_core PMU)
 PHASES = tuple(os.environ.get("MV2_PHASES", "native,cachegrind").split(","))
 REVERSE = os.environ.get("MV2_REVERSE") == "1"
+LONG_FIRST = os.environ.get("MV2_LONG_FIRST") == "1"   # tasks with >=1 s commands first
+PART = os.environ.get("MV2_PART")                     # "even" or "odd" positions of the long-first list
 NATIVE_TIMEOUT = 600
 CG_TIMEOUT = 5400
 EVENTS = ("cpu_core/instructions/,cpu_core/instructions/u,cpu_core/cycles/,"
@@ -208,6 +210,20 @@ def main():
     count = int(sys.argv[2]) if len(sys.argv) > 2 else 10**9
     by = load_cmds()
     insts = list(by)[start:start + count]
+    if LONG_FIRST:
+        nlong = defaultdict(int)
+        for l in open(DATA / "swe_verified_durations.jsonl"):
+            r = json.loads(l)
+            if 1.0 <= r["duration_s"] < 119.0:
+                nlong[r["instance_id"]] += 1
+        longs = sorted([i for i in insts if nlong[i]], key=lambda i: -nlong[i])
+        rest = [i for i in insts if not nlong[i]]
+        if PART == "even":      # P-core worker: even long tasks, then odd ones (native only by then), then rest
+            insts = longs[0::2] + longs[1::2] + rest
+        elif PART == "odd":     # E-core Cachegrind worker: odd long tasks, then the rest from the end
+            insts = longs[1::2] + rest[::-1]
+        else:
+            insts = longs + rest
     if REVERSE:
         insts = insts[::-1]
     out = open(OUT, "a")
